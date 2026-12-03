@@ -26,6 +26,8 @@ async function startServer() {
   const server = createServer(app);
 
   const isProduction = process.env.NODE_ENV === "production";
+  const port = Number(process.env.PORT) || 3000;
+  let shuttingDown = false;
 
   // ── rembg 按需启动管理 ────────────────────────────────────────────────────
   const rembgScriptPath = path.resolve(__dirname, "..", "rembg_server.py");
@@ -40,57 +42,86 @@ async function startServer() {
     rembgReady = false;
     console.log("[rembg] Starting rembg service on demand...");
 
-    rembgProcess = spawn("python3.11", [rembgScriptPath], {
+    const proc = spawn("python3.11", [rembgScriptPath], {
       detached: false,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    rembgProcess = proc;
+    let settled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | undefined;
+    let healthReq: http.ClientRequest | undefined;
+    const startupTimer = setTimeout(() => {
+      console.warn("[rembg] Startup timeout (30s).");
+      settle(new Error("rembg startup timeout"));
+    }, 30000);
 
-    rembgProcess.stdout?.on("data", (d: Buffer) => {
-      const msg = d.toString().trim();
-      console.log("[rembg]", msg);
-      // 检测 Flask 启动完成
-      if (!rembgReady && (msg.includes("Running on") || msg.includes("Serving Flask"))) {
-        rembgReady = true;
-        rembgStarting = false;
-        console.log("[rembg] Service is ready.");
-        const cbs = rembgReadyCallbacks.splice(0);
-        cbs.forEach(cb => cb());
-      }
-    });
-
-    rembgProcess.stderr?.on("data", (d: Buffer) => {
-      const msg = d.toString().trim();
-      console.error("[rembg]", msg);
-      // stderr 也可能包含 Flask 启动信息
-      if (!rembgReady && (msg.includes("Running on") || msg.includes("Serving Flask"))) {
-        rembgReady = true;
-        rembgStarting = false;
-        console.log("[rembg] Service is ready (via stderr).");
-        const cbs = rembgReadyCallbacks.splice(0);
-        cbs.forEach(cb => cb());
-      }
-    });
-
-    rembgProcess.on("exit", (code: number | null) => {
-      console.log(`[rembg] Process exited with code ${code}. Will restart on next request.`);
-      rembgProcess = null;
-      rembgReady = false;
+    function settle(err?: Error): void {
+      if (settled) return;
+      settled = true;
+      clearTimeout(startupTimer);
+      if (pollTimer) clearTimeout(pollTimer);
+      healthReq?.destroy();
       rembgStarting = false;
-      // 通知所有等待中的回调（如果有）
-      const cbs = rembgReadyCallbacks.splice(0);
-      cbs.forEach(cb => cb(new Error(`rembg exited with code ${code}`)));
-    });
-
-    // 超时保护：60 秒内未就绪则认为启动失败
-    setTimeout(() => {
-      if (rembgStarting && !rembgReady) {
-        console.warn("[rembg] Startup timeout (60s), marking as ready anyway to allow requests through.");
-        rembgReady = true;
-        rembgStarting = false;
-        const cbs = rembgReadyCallbacks.splice(0);
-        cbs.forEach(cb => cb());
+      rembgReady = !err;
+      if (err) {
+        rembgProcess = null;
+        try { proc.kill(); } catch { /* ignore */ }
+      } else {
+        console.log("[rembg] Service HTTP health is ready.");
       }
-    }, 60000);
+      const cbs = rembgReadyCallbacks.splice(0);
+      cbs.forEach(cb => cb(err));
+    }
+
+    function pollHealth(): void {
+      if (settled) return;
+      let probeFinished = false;
+      const retry = () => {
+        if (probeFinished || settled) return;
+        probeFinished = true;
+        pollTimer = setTimeout(pollHealth, 500);
+      };
+      healthReq = http.get("http://127.0.0.1:5001/api/health", (healthRes) => {
+        let body = "";
+        healthRes.setEncoding("utf8");
+        healthRes.on("data", (chunk: string) => {
+          body += chunk;
+          if (body.length > 4096) healthReq?.destroy();
+        });
+        healthRes.on("error", retry);
+        healthRes.on("end", () => {
+          if (settled) return;
+          try {
+            if (healthRes.statusCode === 200 && JSON.parse(body).status === "ok") {
+              probeFinished = true;
+              settle();
+              return;
+            }
+          } catch { /* invalid health response is not ready */ }
+          retry();
+        });
+      });
+      healthReq.on("error", retry);
+      healthReq.setTimeout(1000, () => healthReq?.destroy());
+    }
+
+    proc.stdout?.on("data", (d: Buffer) => console.log("[rembg]", d.toString().trim()));
+    proc.stderr?.on("data", (d: Buffer) => console.error("[rembg]", d.toString().trim()));
+    proc.on("error", () => {
+      console.error("[rembg] Process spawn failed.");
+      settle(new Error("rembg spawn failed"));
+    });
+    proc.on("exit", (code: number | null) => {
+      console.log(`[rembg] Process exited with code ${code}. Will restart on next request.`);
+      if (!settled) {
+        settle(new Error("rembg exited before ready"));
+      } else if (rembgProcess === proc) {
+        rembgProcess = null;
+        rembgReady = false;
+        rembgStarting = false;
+      }
+    });
+    pollHealth();
   }
 
   function ensureRembgReady(callback: (err?: Error) => void): void {
@@ -105,10 +136,48 @@ async function startServer() {
   }
 
   // ── rembg 请求中间件：按需启动后再代理 ──────────────────────────────────
+  const rembgErrorReasons: Record<string, { status: number; message: string }> = {
+    POOF_NOT_CONFIGURED: { status: 503, message: "精准抠图服务尚未配置，请选择免费抠图或稍后重试" },
+    POOF_AUTH_ERROR: { status: 503, message: "精准抠图服务认证失败，请联系管理员或选择免费抠图" },
+    POOF_CREDITS_EXHAUSTED: { status: 402, message: "精准抠图额度已用尽，请选择免费抠图或联系管理员充值" },
+    POOF_RATE_LIMITED: { status: 429, message: "精准抠图请求过于频繁，请稍后重试或选择免费抠图" },
+    POOF_TIMEOUT: { status: 504, message: "精准抠图请求超时，请稍后重试" },
+    POOF_CONNECTION_ERROR: { status: 503, message: "精准抠图服务暂不可用，请稍后重试" },
+    POOF_UPSTREAM_ERROR: { status: 502, message: "精准抠图服务处理失败，请稍后重试" },
+    POOF_INVALID_OUTPUT: { status: 502, message: "精准抠图未返回有效透明PNG，请稍后重试" },
+    REMBG_PROCESSING_ERROR: { status: 502, message: "抠图处理失败，请检查图片后重试" },
+  };
   function proxyToRembg(req: express.Request, res: express.Response): void {
+    let completed = false;
+    let proxyReq: http.ClientRequest | undefined;
+    // 包含冷启动的总预算 100s < Python 105s < 贴纸外层代理 120s。
+    const timer = setTimeout(() => {
+      fail(504, "抠图请求超时，请稍后重试");
+    }, 100000);
+    const cleanup = () => {
+      completed = true;
+      clearTimeout(timer);
+    };
+    res.on("finish", cleanup);
+    res.on("close", () => {
+      cleanup();
+      proxyReq?.destroy();
+    });
+    function fail(status: number, message: string, reasonCode?: string): void {
+      if (completed) return;
+      cleanup();
+      if (res.headersSent) {
+        res.destroy();
+      } else {
+        res.status(status).json({ success: false, error_code: "REMBG_FAILED", error: message, ...(reasonCode ? { reason_code: reasonCode } : {}) });
+      }
+      proxyReq?.destroy();
+    }
     ensureRembgReady((err) => {
+      if (completed) return;
       if (err) {
-        res.status(503).json({ error: "rembg service unavailable", detail: err.message });
+        const timedOut = err.message === "rembg startup timeout";
+        fail(timedOut ? 504 : 503, timedOut ? "抠图服务启动超时，请稍后重试" : "抠图服务启动失败，请稍后重试");
         return;
       }
 
@@ -121,19 +190,47 @@ async function startServer() {
         headers: req.headers,
       };
 
-      const proxyReq = http.request(options, (proxyRes) => {
+      proxyReq = http.request(options, (proxyRes) => {
+        if (completed) {
+          proxyRes.destroy();
+          return;
+        }
+        if ((proxyRes.statusCode || 200) >= 400) {
+          const status = proxyRes.statusCode === 503 || proxyRes.statusCode === 504 ? proxyRes.statusCode : 502;
+          let errorBody = "";
+          const upstreamFailure = () => {
+            // 仅接受固定契约+白名单原因，绝不透传上游提示、正文或任意reason_code。
+            try {
+              const data = JSON.parse(errorBody);
+              const reason = data?.reason_code;
+              if (data?.success === false && data?.error_code === "REMBG_FAILED" && typeof reason === "string" && Object.prototype.hasOwnProperty.call(rembgErrorReasons, reason)) {
+                const safe = rembgErrorReasons[reason];
+                fail(safe.status, safe.message, reason);
+                return;
+              }
+            } catch { /* unknown response falls through to a fixed safe error */ }
+            if (errorBody.includes("api_sunset") || errorBody.includes("API Sunset")) {
+              fail(502, "精准抠图服务的旧 API 已停止服务，当前无法使用。可选择免费抠图，或手动关闭 AI 自动抠图后生成。", "API_SUNSET");
+            } else {
+              fail(status, status === 504 ? "抠图请求超时，请稍后重试" : "抠图服务处理失败，请稍后重试");
+            }
+          };
+          proxyRes.setEncoding("utf8");
+          proxyRes.on("data", (chunk: string) => {
+            errorBody = (errorBody + chunk).slice(0, 8192);
+          });
+          proxyRes.on("end", upstreamFailure);
+          proxyRes.on("error", upstreamFailure);
+          return;
+        }
         res.writeHead(proxyRes.statusCode || 200, proxyRes.headers);
+        proxyRes.on("error", () => fail(502, "抠图服务响应失败，请稍后重试"));
         proxyRes.pipe(res, { end: true });
       });
 
-      proxyReq.on("error", (e) => {
-        console.error("[rembg] Proxy error:", e.message);
-        res.status(502).json({ error: "rembg proxy error", detail: e.message });
-      });
-
-      proxyReq.setTimeout(120000, () => {
-        proxyReq.destroy();
-        res.status(504).json({ error: "rembg request timeout" });
+      proxyReq.on("error", () => {
+        console.error("[rembg] Proxy request failed.");
+        fail(502, "抠图服务连接失败，请稍后重试");
       });
 
       req.pipe(proxyReq, { end: true });
@@ -142,10 +239,13 @@ async function startServer() {
 
   // ── 启动贴纸合成 Python 微服务（常驻，内存占用小）────────────────────────
   const stickerScriptPath = path.resolve(__dirname, "..", "sticker_server.py");
-  let stickerProcess = spawn("python3.11", [stickerScriptPath], {
-    detached: false,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const spawnSticker = () => spawn("python3.11", [stickerScriptPath], {
+      detached: false,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, REMBG_SERVER_URL: `http://127.0.0.1:${port}/api/remove-bg` },
+    });
+  let stickerProcess = spawnSticker();
+  let stickerRestartTimer: ReturnType<typeof setTimeout> | undefined;
 
   function attachStickerListeners(proc: ReturnType<typeof spawn>) {
     proc.stdout?.on("data", (d: Buffer) =>
@@ -154,17 +254,19 @@ async function startServer() {
     proc.stderr?.on("data", (d: Buffer) =>
       console.error("[sticker]", d.toString().trim()),
     );
-    proc.on("exit", (code: number | null) => {
-      console.warn(`[sticker] process exited with code ${code}, restarting in 3s...`);
-      setTimeout(() => {
+    const restart = () => {
+      if (shuttingDown || stickerRestartTimer) return;
+      console.warn("[sticker] process unavailable, restarting in 3s...");
+      stickerRestartTimer = setTimeout(() => {
+        stickerRestartTimer = undefined;
+        if (shuttingDown) return;
         console.log("[sticker] Restarting sticker service...");
-        stickerProcess = spawn("python3.11", [stickerScriptPath], {
-          detached: false,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+        stickerProcess = spawnSticker();
         attachStickerListeners(stickerProcess);
       }, 3000);
-    });
+    };
+    proc.on("exit", restart);
+    proc.on("error", restart);
   }
 
   attachStickerListeners(stickerProcess);
@@ -247,8 +349,6 @@ async function startServer() {
     res.sendFile(path.join(staticPath, "index.html"));
   });
 
-  const port = Number(process.env.PORT) || 3000;
-
   server.timeout = 150000;
   server.keepAliveTimeout = 150000;
 
@@ -261,6 +361,8 @@ async function startServer() {
   // ── 优雅关闭 ────────────────────────────────────────────────────────────────
   process.on("SIGTERM", () => {
     console.log("[server] SIGTERM received, shutting down...");
+    shuttingDown = true;
+    if (stickerRestartTimer) clearTimeout(stickerRestartTimer);
     try { if (rembgProcess) rembgProcess.kill(); } catch { /* ignore */ }
     try { stickerProcess.kill(); } catch { /* ignore */ }
     server.close(() => {

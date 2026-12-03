@@ -440,7 +440,7 @@ export default function StickerGenerator() {
   const [loading, setLoading] = useState(false);
   const [loadingStep, setLoadingStep] = useState(0);
   const [resultB64, setResultB64] = useState<string | null>(null);
-  const [faceDetected, setFaceDetected] = useState<boolean | null>(null);
+  const [generationError, setGenerationError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   // 拖拽微调相关
@@ -461,7 +461,7 @@ export default function StickerGenerator() {
     }
     setPhotoFile(file);
     setResultB64(null);
-    setFaceDetected(null);
+    setGenerationError(null);
     setAdjustMode(false);
     setAdjustedDataUrl(null);
     const reader = new FileReader();
@@ -489,11 +489,18 @@ export default function StickerGenerator() {
     setLoading(true);
     setLoadingStep(0);
     setResultB64(null);
+    setGenerationError(null);
+    setBgBottomB64(null);
+    setBgTopB64(null);
+    setPersonB64(null);
+    setLayoutInfo(null);
     setAdjustMode(false);
     setAdjustedDataUrl(null);
 
+    const controller = new AbortController();
+    const requestTimer = window.setTimeout(() => controller.abort(), 125000);
     try {
-      // 直接发送原图，后端使用 u2net_human_seg 模型处理抠图
+      // 开启抠图时必须确认后端完成，不能静默使用原图。
       setLoadingStep(1);
       const formData = new FormData();
       formData.append('photo', photoFile, 'photo.png');
@@ -506,26 +513,32 @@ export default function StickerGenerator() {
       const res = await fetch('/api/sticker/generate-layers', {
         method: 'POST',
         body: formData,
+        signal: controller.signal,
       });
       setLoadingStep(3);
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || '生成失败');
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || (res.status === 504 ? '处理超时，请稍后重试。' : `生成服务暂时不可用（HTTP ${res.status}），请稍后重试。`));
+      }
+      if (useRembg && data.rembg_applied !== true) {
+        throw new Error('抠图未成功完成，请重试；如需保留原图，请手动关闭「AI 自动抠图」后重新生成。');
+      }
 
       setResultB64(data.result);
       setBgBottomB64(data.bg_bottom_layer);
       setBgTopB64(data.bg_top_layer);
       setPersonB64(data.person_layer);
       setLayoutInfo(data.layout);
-      setFaceDetected(data.face_detected ?? null);
 
-      if (data.face_detected === false) {
-        toast('未检测到人脸，已使用默认构图。可点击「手动调整构图」微调。', { icon: '⚠️' });
-      } else {
-        toast.success('贴纸生成成功！如构图不理想可点击「手动调整构图」。');
-      }
+      toast.success(`${useRembg ? '抠图完成，' : ''}贴纸生成成功！如构图不理想可点击「手动调整构图」。`);
     } catch (err: unknown) {
-      toast.error(`生成失败：${err instanceof Error ? err.message : '未知错误'}`);
+      const message = controller.signal.aborted
+        ? '处理超时，请稍后重试；本次未生成贴纸。'
+        : err instanceof Error ? err.message : '生成失败，请稍后重试。';
+      setGenerationError(message);
+      toast.error(message);
     } finally {
+      window.clearTimeout(requestTimer);
       setLoading(false);
       setLoadingStep(0);
     }
@@ -558,6 +571,7 @@ export default function StickerGenerator() {
     setUseRembg(false);
     setRembgMode('free');
     setResultB64(null);
+    setGenerationError(null);
     setAdjustMode(false);
     setAdjustedDataUrl(null);
     setBgBottomB64(null);
@@ -672,7 +686,7 @@ export default function StickerGenerator() {
                     }`}
                   >
                     <span className="text-sm font-bold text-gray-800">🆓 免费抠图</span>
-                    <span className="text-xs text-gray-500">速度快，精度一般</span>
+                    <span className="text-xs text-gray-500">本地 AI，首次处理较慢</span>
                     <span className="text-xs text-green-600 font-medium">无限次使用</span>
                   </button>
                   <button
@@ -685,8 +699,8 @@ export default function StickerGenerator() {
                     }`}
                   >
                     <span className="text-sm font-bold text-gray-800">⭐ 精准抠图</span>
-                    <span className="text-xs text-gray-500">发丝级精度，效果极佳</span>
-                    <span className="text-xs text-blue-600 font-medium">每月 50 次免费</span>
+                    <span className="text-xs text-gray-500">Poof 云端 AI 处理</span>
+                    <span className="text-xs text-blue-600 font-medium">账号每月共享 100 次免费额度</span>
                   </button>
                 </div>
               )}
@@ -709,6 +723,13 @@ export default function StickerGenerator() {
                 <RotateCcw size={16} />
               </Button>
             </div>
+            {generationError && (
+              <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+                <p className="font-bold">本次生成未完成</p>
+                <p className="mt-1">{generationError}</p>
+                <p className="mt-2 text-xs">不会自动退回未抠图原图。可重试；如需保留原图，请手动关闭「AI 自动抠图」后重新生成。</p>
+              </div>
+            )}
           </div>
 
           {/* 右侧：预览 */}
@@ -786,8 +807,8 @@ export default function StickerGenerator() {
                 <li>• 照片将自动居中填满圆形区域，适合各种构图的照片</li>
                 <li>• 开启「AI 自动抠图」可去除背景，让人物与黄色背景融合更自然：
                   <ul className="mt-1 ml-3 space-y-0.5">
-                    <li>- 🆓 免费抠图：本地模型处理，速度快（5-10 秒），无次数限制</li>
-                    <li>- ⭐ 精准抠图：云端 AI 处理，发丝级精度，每月 50 次免费</li>
+                    <li>- 🆓 免费抠图：本地模型处理，首次加载较慢，无次数限制；细节效果因照片而异</li>
+                    <li>- ⭐ 精准抠图：Poof 云端处理，账号每月共享 100 次免费额度；用尽后暂不可用</li>
                   </ul>
                 </li>
                 <li>• 如构图不理想，点击「手动调整构图」可拖动人物位置微调</li>

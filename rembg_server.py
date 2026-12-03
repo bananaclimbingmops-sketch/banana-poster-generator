@@ -4,7 +4,7 @@ rembg 抠图微服务
 - POST /api/remove-bg：接收图片文件，返回透明背景 PNG（base64）
 - 支持两种抠图模式（通过 mode 参数选择）：
     mode=free（默认）：使用本地 u2netp 轻量模型，免费，速度快，精度一般
-    mode=premium：调用 remove.bg API，付费（每月 50 次免费），精度极高
+    mode=premium：调用 Poof API，按账号额度计费
 - 自动将图片缩放到最大 MAX_SIZE px，避免大图超时
 - 懒加载模型：第一次请求时才加载模型，节省内存
 - 空闲超时：10 分钟无请求自动退出，由 Node.js 按需重启
@@ -27,9 +27,27 @@ CORS(app)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# ── remove.bg API Key（从环境变量读取）──────────────────────────────────────
-REMOVE_BG_API_KEY = os.environ.get("REMOVE_BG_API_KEY", "")
-REMOVE_BG_API_URL = "https://api.remove.bg/v1.0/removebg"
+# 只使用 Poof 环境配置；health 仅报告是否配置，不验证密钥或账号额度。
+POOF_API_KEY = os.environ.get("POOF_API_KEY", "").strip()
+POOF_API_URL = "https://api.poof.bg/v1/remove"
+
+POOF_ERRORS = {
+    "POOF_NOT_CONFIGURED": (503, "精准抠图服务尚未配置，请选择免费抠图或稍后重试"),
+    "POOF_AUTH_ERROR": (503, "精准抠图服务认证失败，请联系管理员或选择免费抠图"),
+    "POOF_CREDITS_EXHAUSTED": (402, "精准抠图额度已用尽，请选择免费抠图或联系管理员充值"),
+    "POOF_RATE_LIMITED": (429, "精准抠图请求过于频繁，请稍后重试或选择免费抠图"),
+    "POOF_TIMEOUT": (504, "精准抠图请求超时，请稍后重试"),
+    "POOF_CONNECTION_ERROR": (503, "精准抠图服务暂不可用，请稍后重试"),
+    "POOF_UPSTREAM_ERROR": (502, "精准抠图服务处理失败，请稍后重试"),
+    "POOF_INVALID_OUTPUT": (502, "精准抠图未返回有效透明PNG，请稍后重试"),
+}
+
+
+class PoofError(Exception):
+    def __init__(self, reason_code: str):
+        self.reason_code = reason_code
+        self.status_code, message = POOF_ERRORS[reason_code]
+        super().__init__(message)
 
 # ── 懒加载：模型在第一次请求时才加载 ────────────────────────────────────────
 _session = None
@@ -101,27 +119,47 @@ def remove_bg_free(image_bytes: bytes) -> bytes:
 
 
 def remove_bg_premium(image_bytes: bytes) -> bytes:
-    """调用 remove.bg API 抠图（付费，精度更高）"""
-    if not REMOVE_BG_API_KEY:
-        raise ValueError("REMOVE_BG_API_KEY 未配置，无法使用付费抠图")
+    """Poof 单次请求，失败不重试、不回退原图；不读取或记录上游错误正文。"""
+    if not POOF_API_KEY:
+        raise PoofError("POOF_NOT_CONFIGURED")
 
     input_bytes = resize_if_needed(image_bytes, MAX_SIZE_PREMIUM)
+    try:
+        resp = http_requests.post(
+            POOF_API_URL,
+            files={"file": ("photo.png", input_bytes, "image/png")},
+            data={"format": "png", "channels": "rgba", "size": "full", "crop": "false"},
+            headers={"x-api-key": POOF_API_KEY},
+            timeout=60,
+            allow_redirects=False,
+        )
+    except http_requests.Timeout:
+        raise PoofError("POOF_TIMEOUT") from None
+    except http_requests.ConnectionError:
+        raise PoofError("POOF_CONNECTION_ERROR") from None
+    except http_requests.RequestException:
+        raise PoofError("POOF_UPSTREAM_ERROR") from None
 
-    resp = http_requests.post(
-        REMOVE_BG_API_URL,
-        files={"image_file": ("photo.png", input_bytes, "image/png")},
-        data={"size": "auto"},
-        headers={"X-Api-Key": REMOVE_BG_API_KEY},
-        timeout=60,
-    )
+    if resp.status_code != 200:
+        reason = {
+            401: "POOF_AUTH_ERROR", 403: "POOF_AUTH_ERROR",
+            402: "POOF_CREDITS_EXHAUSTED", 429: "POOF_RATE_LIMITED",
+        }.get(resp.status_code, "POOF_UPSTREAM_ERROR")
+        raise PoofError(reason)
 
-    if resp.status_code == 200:
-        logger.info(f"[premium] remove.bg done. Output: {len(resp.content)} bytes")
-        return resp.content
-    else:
-        error_msg = resp.text[:200] if resp.text else f"HTTP {resp.status_code}"
-        logger.error(f"[premium] remove.bg API error: {resp.status_code} {error_msg}")
-        raise RuntimeError(f"remove.bg API 返回错误: {resp.status_code} {error_msg}")
+    try:
+        with Image.open(io.BytesIO(resp.content)) as img:
+            if img.format != "PNG":
+                raise ValueError("not PNG")
+            img.verify()
+        with Image.open(io.BytesIO(resp.content)) as img:
+            alpha_min, alpha_max = img.convert("RGBA").getchannel("A").getextrema()
+            if alpha_min == 255 or alpha_max == 0:
+                raise ValueError("opaque or empty output")
+    except Exception:
+        raise PoofError("POOF_INVALID_OUTPUT") from None
+    logger.info("[premium] Poof done. Output: %s bytes", len(resp.content))
+    return resp.content
 
 
 @app.route("/api/remove-bg", methods=["POST"])
@@ -143,7 +181,7 @@ def remove_bg():
 
     try:
         input_bytes = file.read()
-        logger.info(f"Processing image: {file.filename}, size: {len(input_bytes)} bytes, mode={mode}")
+        logger.info("Processing image: size=%s bytes, mode=%s", len(input_bytes), mode)
 
         if mode == "premium":
             output_bytes = remove_bg_premium(input_bytes)
@@ -153,11 +191,17 @@ def remove_bg():
         b64 = base64.b64encode(output_bytes).decode("utf-8")
         data_url = f"data:image/png;base64,{b64}"
 
-        return jsonify({"success": True, "result": b64, "imageUrl": data_url, "mode": mode})
+        return jsonify({"success": True, "result": b64, "imageUrl": data_url, "mode": mode,
+                        "provider": "poof" if mode == "premium" else "u2netp"})
 
-    except Exception as e:
-        logger.error(f"Error processing image (mode={mode}): {e}")
-        return jsonify({"error": str(e)}), 500
+    except PoofError as e:
+        logger.warning("rembg failed (mode=%s, reason=%s)", mode, e.reason_code)
+        return jsonify({"success": False, "error_code": "REMBG_FAILED",
+                        "reason_code": e.reason_code, "error": str(e)}), e.status_code
+    except Exception:
+        logger.error("rembg processing failed (mode=%s)", mode)
+        return jsonify({"success": False, "error_code": "REMBG_FAILED",
+                        "reason_code": "REMBG_PROCESSING_ERROR", "error": "抠图处理失败，请检查图片后重试"}), 502
 
 
 @app.route("/api/health", methods=["GET"])
@@ -166,7 +210,8 @@ def health():
     return jsonify({
         "status": "ok",
         "model": "u2netp",
-        "premium_available": bool(REMOVE_BG_API_KEY),
+        "premium_available": bool(POOF_API_KEY),
+        "premium_provider": "poof",
     })
 
 
