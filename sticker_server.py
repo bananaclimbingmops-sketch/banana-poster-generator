@@ -56,7 +56,105 @@ NAME_Y = 182.93 * SCALE
 FONT_SIZE = int(21.78 * SCALE)
 
 # 抠图通过调用 rembg_server（端口 5001）实现，避免重复加载大模型占用内存
-REMBG_SERVER_URL = "http://127.0.0.1:5001/api/remove-bg"
+REMBG_SERVER_URL = os.environ.get("REMBG_SERVER_URL", "http://127.0.0.1:5001/api/remove-bg")
+
+
+REMBG_ERROR_REASONS = {
+    "POOF_NOT_CONFIGURED": (503, "精准抠图服务尚未配置，请选择免费抠图或稍后重试"),
+    "POOF_AUTH_ERROR": (503, "精准抠图服务认证失败，请联系管理员或选择免费抠图"),
+    "POOF_CREDITS_EXHAUSTED": (402, "精准抠图额度已用尽，请选择免费抠图或联系管理员充值"),
+    "POOF_RATE_LIMITED": (429, "精准抠图请求过于频繁，请稍后重试或选择免费抠图"),
+    "POOF_TIMEOUT": (504, "精准抠图请求超时，请稍后重试"),
+    "POOF_CONNECTION_ERROR": (503, "精准抠图服务暂不可用，请稍后重试"),
+    "POOF_UPSTREAM_ERROR": (502, "精准抠图服务处理失败，请稍后重试"),
+    "POOF_INVALID_OUTPUT": (502, "精准抠图未返回有效透明PNG，请稍后重试"),
+    "REMBG_PROCESSING_ERROR": (502, "抠图处理失败，请检查图片后重试"),
+}
+
+
+class RembgError(Exception):
+    """仅抠图阶段使用；不向客户端暴露上游响应或密钥。"""
+    def __init__(self, message: str, status_code: int = 502, reason_code: str | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.reason_code = reason_code
+
+
+def rembg_error_response(error: RembgError):
+    data = {"success": False, "error_code": "REMBG_FAILED", "error": str(error)}
+    if error.reason_code:
+        data["reason_code"] = error.reason_code
+    return jsonify(data), error.status_code
+
+
+def remove_background(photo_bytes: bytes, mode: str, metadata: dict | None = None) -> bytes:
+    # 单次调用：尤其 premium 不得因自动重试重复计费。
+    try:
+        resp = http_requests.post(
+            REMBG_SERVER_URL,
+            files={'file': ('photo.png', photo_bytes, 'image/png')},
+            data={'mode': mode},
+            timeout=105,
+        )
+    except http_requests.Timeout:
+        logger.warning("rembg timeout (mode=%s)", mode)
+        raise RembgError("抠图请求超时，请稍后重试", 504) from None
+    except http_requests.ConnectionError:
+        logger.warning("rembg unavailable (mode=%s)", mode)
+        raise RembgError("抠图服务暂不可用，请稍后重试", 503) from None
+    except http_requests.RequestException:
+        logger.warning("rembg request failed (mode=%s)", mode)
+        raise RembgError("抠图请求失败，请稍后重试") from None
+
+    logger.info("rembg response (mode=%s, status=%s)", mode, resp.status_code)
+    if resp.status_code != 200:
+        # 仅保留固定错误契约的白名单原因，提示和HTTP状态均由本地常量生成。
+        try:
+            failure = resp.json()
+        except Exception:
+            failure = None
+        if isinstance(failure, dict) and failure.get("success") is False and failure.get("error_code") == "REMBG_FAILED":
+            reason = failure.get("reason_code")
+            if isinstance(reason, str) and reason in REMBG_ERROR_REASONS:
+                status, message = REMBG_ERROR_REASONS[reason]
+                raise RembgError(message, status, reason)
+        # 仅识别明确的停服标记，不回传上游正文（可能包含密钥或其他敏感信息）。
+        upstream_text = resp.text if isinstance(resp.text, str) else ""
+        if "api_sunset" in upstream_text[:8192] or "API Sunset" in upstream_text[:8192] or '"API_SUNSET"' in upstream_text[:8192]:
+            raise RembgError(
+                "精准抠图服务的旧 API 已停止服务，当前无法使用。可选择免费抠图，或手动关闭 AI 自动抠图后生成。",
+                502, "API_SUNSET"
+            )
+        status = resp.status_code if resp.status_code in (503, 504) else 502
+        message = {503: "抠图服务暂不可用，请稍后重试", 504: "抠图请求超时，请稍后重试"}.get(
+            status, "抠图服务处理失败，请稍后重试"
+        )
+        raise RembgError(message, status)
+
+    try:
+        data = resp.json()
+        if not isinstance(data, dict) or data.get("success") is not True:
+            raise ValueError("unsuccessful response")
+        encoded = data.get("result")
+        if not isinstance(encoded, str) or not encoded:
+            raise ValueError("missing result")
+        person_bytes = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(person_bytes)) as img:
+            if img.format != "PNG":
+                raise ValueError("not PNG")
+            img.verify()
+        with Image.open(io.BytesIO(person_bytes)) as img:
+            alpha = img.convert("RGBA").getchannel("A")
+            alpha_min, alpha_max = alpha.getextrema()
+            if alpha_min == 255 or alpha_max == 0:
+                raise ValueError("opaque or empty output")
+    except Exception:
+        logger.warning("rembg invalid or opaque output (mode=%s)", mode)
+        raise RembgError("抠图未返回有效透明PNG，请稍后重试") from None
+    if metadata is not None:
+        provider = data.get("provider")
+        metadata["provider"] = provider if provider in ("poof", "u2netp") else None
+    return person_bytes
 
 # ── 预渲染背景 PNG ────────────────────────────────────────────────────────────
 def load_background() -> Image.Image:
@@ -109,45 +207,20 @@ def generate_sticker(
     photo_bytes: bytes,
     name: str,
     nationality: str,
-    use_rembg: bool = True,
+    use_rembg: bool = False,
     rembg_mode: str = "free",
     return_layers: bool = False,
+    rembg_metadata: dict | None = None,
 ) -> tuple:
     """
     合成定线员贴纸
-    return_layers=False: 返回 (PNG bytes, face_detected: bool)
-    return_layers=True:  返回 (PNG bytes, face_detected: bool, person_bytes, bg_bytes, bg_top_bytes, layout_info)
+    return_layers=False: 返回 (PNG bytes, face_detected: None)
+    return_layers=True:  返回 (PNG bytes, face_detected: None, person_bytes, bg_bytes, bg_top_bytes, layout_info)
+    未进行真实人脸检测，None 表示未知而非未检测到人脸。
     """
     # 1. 抠图（调用 rembg_server HTTP 接口，避免重复加载大模型）
     if use_rembg:
-        import time as _time
-        person_bytes = None
-        max_retries = 3
-        retry_delay = 5  # 秒，等待 rembg_server 按需启动
-        for attempt in range(max_retries):
-            try:
-                resp = http_requests.post(
-                    REMBG_SERVER_URL,
-                    files={'file': ('photo.png', photo_bytes, 'image/png')},
-                    data={'mode': rembg_mode},
-                    timeout=90,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    import base64 as _b64
-                    person_bytes = _b64.b64decode(data['result'])
-                    logger.info(f"rembg via rembg_server completed successfully (mode={rembg_mode}, attempt={attempt+1})")
-                    break
-                else:
-                    logger.warning(f"rembg_server returned {resp.status_code} (attempt {attempt+1}/{max_retries})")
-            except Exception as e:
-                logger.warning(f"rembg_server call failed: {e} (attempt {attempt+1}/{max_retries})")
-                if attempt < max_retries - 1:
-                    logger.info(f"Waiting {retry_delay}s for rembg_server to start...")
-                    _time.sleep(retry_delay)
-        if person_bytes is None:
-            logger.warning("All rembg attempts failed, using original image")
-            person_bytes = photo_bytes
+        person_bytes = remove_background(photo_bytes, rembg_mode, rembg_metadata)
     else:
         person_bytes = photo_bytes
 
@@ -318,7 +391,7 @@ def generate_sticker(
     output = io.BytesIO()
     result.save(output, format="PNG", dpi=(300, 300))
     if not return_layers:
-        return output.getvalue(), False
+        return output.getvalue(), None
 
     # 9. 额外返回分层数据（用于前端拖拽微调）
     # bg_bottom：纯黄色圆形背景 + 香蕉 logo（人物下方）
@@ -433,7 +506,7 @@ def generate_sticker(
         "scale_ratio": scale_ratio,
         "canvas_size": OUTPUT_SIZE,
     }
-    return output.getvalue(), False, person_out.getvalue(), bg_bottom_out.getvalue(), bg_top_out.getvalue(), layout_info
+    return output.getvalue(), None, person_out.getvalue(), bg_bottom_out.getvalue(), bg_top_out.getvalue(), layout_info
 
 
 @app.route("/api/sticker/generate", methods=["POST"])
@@ -447,26 +520,31 @@ def generate():
         return jsonify({"error": "Name is required"}), 400
 
     nationality = request.form.get("nationality", "").strip()
-    use_rembg = request.form.get("rembg", "true").lower() == "true"
+    use_rembg = request.form.get("rembg", "false").lower() == "true"
     rembg_mode = request.form.get("rembg_mode", "free").strip().lower()
     if rembg_mode not in ("free", "premium"):
         rembg_mode = "free"
     try:
         photo_bytes = file.read()
         logger.info(f"Generating sticker for: {name} ({nationality}), rembg={use_rembg}, mode={rembg_mode}")
-        sticker_bytes, _ = generate_sticker(photo_bytes, name, nationality, use_rembg, rembg_mode)
+        rembg_metadata = {}
+        sticker_bytes, _ = generate_sticker(photo_bytes, name, nationality, use_rembg, rembg_mode, rembg_metadata=rembg_metadata)
 
         b64 = base64.b64encode(sticker_bytes).decode("utf-8")
         logger.info(f"Sticker generated: {len(sticker_bytes)} bytes")
         return jsonify({
             "success": True,
             "result": b64,
-            "face_detected": False,
+            "face_detected": None,
+            "rembg_applied": use_rembg,
+            "rembg_provider": rembg_metadata.get("provider"),
         })
 
+    except RembgError as e:
+        return rembg_error_response(e)
     except Exception as e:
         logger.error(f"Sticker generation failed: {e}", exc_info=True)
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"success": False, "error": "贴纸生成失败，请检查照片后重试"}), 500
 
 
 @app.route("/api/sticker/generate-layers", methods=["POST"])
@@ -479,15 +557,16 @@ def generate_layers():
     if not name:
         return jsonify({"error": "Name is required"}), 400
     nationality = request.form.get("nationality", "").strip()
-    use_rembg = request.form.get("rembg", "true").lower() == "true"
+    use_rembg = request.form.get("rembg", "false").lower() == "true"
     rembg_mode = request.form.get("rembg_mode", "free").strip().lower()
     if rembg_mode not in ("free", "premium"):
         rembg_mode = "free"
     try:
         photo_bytes = file.read()
         logger.info(f"Generating sticker layers for: {name} ({nationality}), rembg={use_rembg}, mode={rembg_mode}")
+        rembg_metadata = {}
         sticker_bytes, _, person_bytes, bg_bytes, bg_top_bytes, layout_info = generate_sticker(
-            photo_bytes, name, nationality, use_rembg, rembg_mode, return_layers=True
+            photo_bytes, name, nationality, use_rembg, rembg_mode, return_layers=True, rembg_metadata=rembg_metadata
         )
         return jsonify({
             "success": True,
@@ -496,11 +575,15 @@ def generate_layers():
             "bg_bottom_layer": base64.b64encode(bg_bytes).decode("utf-8"),
             "bg_top_layer": base64.b64encode(bg_top_bytes).decode("utf-8"),
             "layout": layout_info,
-            "face_detected": False,
+            "face_detected": None,
+            "rembg_applied": use_rembg,
+            "rembg_provider": rembg_metadata.get("provider"),
         })
+    except RembgError as e:
+        return rembg_error_response(e)
     except Exception as e:
         logger.error(f"Sticker layers generation failed: {e}", exc_info=True)
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"success": False, "error": "贴纸生成失败，请检查照片后重试"}), 500
 
 
 @app.route("/api/sticker/nationalities", methods=["GET"])
